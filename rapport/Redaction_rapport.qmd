@@ -1,0 +1,283 @@
+---
+title: "RAPPORT: Rougeole à Kinshasa; prévision 2–4 semaines + score d’alerte hotspot "
+author: "Groupe_3 : BYAMUNGU_IBOLOBOLO_IMANI_LANDU_MBUILA sous la Supervision du Professeur DAVID NIYUKURU et CT HERMAN MATONDO"
+format: html
+editor: visual
+---
+
+
+# INTRODUCTION
+
+La rougeole demeure une maladie infectieuse hautement contagieuse et représente encore un défi majeur de santé publique dans de nombreux pays à ressources limitées. On estime à 95 000 le nombre de personnes décédées de la rougeole en 2024, principalement des enfants de moins de cinq ans, malgré l'existence d'un vaccin sûr et abordable (WHO,Measles; 2025). Il s'agit d' une affection virale hautement contagieuse à transmission respiratoire, exigeant un seuil d’immunité collective de 95% pour interrompre sa propagation(Benn & Aaby, 2023).
+Dans la ville-province de Kinshasa, foyer épidémiologique majeur en République Démocratique du Congo (RDC) avec plus de 15 millions d'habitants, cette pathologie fait face à une circulation endémique caractérisée par des résurgences périodiques(Masresha et al., 2017).
+En dépit des campagnes de vaccination de masse, l'accumulation continue d'enfants « zéro-dose » dans les zones périurbaines à forte croissance démographique crée un terrain favorable à des flambées explosives. Dans ce milieu urbain dense, la vitesse de propagation virale réduit considérablement le délai d'action des autorités sanitaires, rendant la surveillance passive classique insuffisante pour une riposte efficace(Latorre & Blanes, 2013).
+Cette complexité impose le passage à une surveillance proactive basée sur la prévision à court terme pour identifier les zones de santé prioritaires avant l'atteinte du pic épidémique.
+
+## Question de Politique Publique
+
+Compte tenue de cette problématique, comment développer un outil opérationnel intégré permettant de produire, pour chaque zone de santé, des prévisions à court terme (2–4 semaines), un score hotspot et des déclencheurs d’alerte simples afin d’orienter la prise de décision rapide ?
+
+## Objectif général
+
+Mettre en place un système de surveillance proactive et reproductible pour anticiper les flambées de rougeole dans les zones de santé de Kinshasa afin d'optimiser la riposte de la Division Provinciale de la Santé (DPS).
+
+## Objectifs spécifiques
+
+-   produire une prévision à court terme (2 à 4 semaines) du nombre de cas par zone de santé ;
+-   construire un score d’alerte “hotspot” afin de prioriser les actions opérationnelles (logistique, supervision, investigations et rattrapage vaccinal ciblé).
+
+# METHODOLOGIE
+
+## Données utilisées
+
+Les données utilisées dans ce travail sont des données simulées à des fins pédagogiques. Elles reproduisent néanmoins la structure et les contraintes des données réelles de surveillance épidémiologique, notamment la notification hebdomadaire des cas par zone de santé, la présence de valeurs manquantes et les retards de déclaration. Les principales sources de données sont : • les cas hebdomadaires de rougeole par zone de santé ; • les distributions de délais de notification (utilisées pour le nowcasting) ; • des covariables hebdomadaires telles que la pluviométrie, l’ouverture des écoles, les rassemblements de masse et la couverture vaccinale.
+
+
+```{r}
+library(knitr)
+
+
+FIGDIR <- normalizePath("../outputs/figures", winslash = "/", mustWork = FALSE)
+TABDIR <- normalizePath("../outputs/figures/images_tables",  winslash = "/", mustWork = FALSE)
+
+must_exist <- function(path) {
+  if (!file.exists(path)) stop("Fichier introuvable: ", path)
+  path
+}
+
+# Figures fixes
+f_qc_compl  <- must_exist(file.path(FIGDIR, "qc_completeness_hist.png"))
+f_qc_back   <- must_exist(file.path(FIGDIR, "qc_backlog_p99.png"))
+f_rain      <- must_exist(file.path(FIGDIR, "cases_eff_vs_rain_weekly.png"))
+f_school    <- must_exist(file.path(FIGDIR, "cases_eff_vs_school_open_weekly.png"))
+f_map_score <- must_exist(file.path(FIGDIR, "map_hotspots_score_labels.png"))
+f_map_alert <- must_exist(file.path(FIGDIR, "map_hotspots_alert_level_labels.png"))
+arima_1     <- must_exist(file.path(FIGDIR, "ARIMA_grid_1.png"))
+arima_2     <- must_exist(file.path(FIGDIR, "ARIMA_grid_2.png"))
+f_mass      <- must_exist(file.path(FIGDIR, "p_cases_mass.png"))
+
+# Tables (images)
+f_tab_top10 <- must_exist(file.path(TABDIR, "table_top10.png"))
+f_tab_trig  <- must_exist(file.path(TABDIR, "table_triggers.png"))
+f_ar1       <- must_exist(file.path(TABDIR, "AR_Eq1.png"))
+f_ma2       <- must_exist(file.path(TABDIR, "MA_Eq2.png"))
+f_arima     <- must_exist(file.path(TABDIR, "ARIMA.png"))
+
+
+```
+
+
+## Contrôle qualité des données
+
+Un contrôle qualité minimal a été appliqué afin d’évaluer la fiabilité des données. Celui-ci comprend : • la vérification des valeurs manquantes ; • la détection de valeurs négatives ; • l’analyse de la complétude des données par zone de santé. Un seuil de complétude de 60 % a été retenu de manière pragmatique pour inclure une zone dans les analyses de modélisation.
+
+```{r}
+knitr::include_graphics(f_qc_compl)
+```
+
+Figure 1 : Histogramme de complétude des données SNIS par zone de santé.
+
+La complétitude des données utilisées dans notre étude était à 100%. Aucune imputation ou suppression des lignes.
+
+## Diagnostic BACKLOG/OUTLIERS
+
+Backlog = cas survenus auparavant, mais déclarés tardivement et regroupés sur une date récente.
+
+```{r}
+knitr::include_graphics(f_qc_back)
+```
+
+Figure 2 : Évolution hebdomadaire des cas de rougeole à Kinshasa et détection de valeurs extrêmes (P99)
+
+Le graphique montre l’évolution des cas hebdomadaires globaux de rougeole, avec identification d’un backlog suspect (P99). La barre mise en évidence correspond à une semaine dont le nombre de cas dépasse le 99e percentile, suggérant une notification tardive de cas accumulés plutôt qu’une augmentation réelle et soudaine de la transmission.
+
+## Correction des retards de notification (Nowcasting)
+
+Lorsque les données de délais de notification étaient disponibles, une correction simple a été appliquée afin d’estimer les cas effectifs récents. Cette approche repose sur l’utilisation de la probabilité de déclaration sans délai (p_delay0). La correction a été appliquée uniquement aux trois semaines les plus récentes, conformément aux principes du nowcasting en surveillance épidémiologique. En l’absence de données de délais, les cas rapportés ont été utilisés tels quels.
+
+## Analyses bivariées
+
+Ces analyses ont été faites afin d'observer l'évolution des cas en fonction des autres covariables.
+
+-   La rélation entre la quantité des précipitation et le nombre des cas de Rougeole
+-   La rélation entre l'ouverture des écoles et le nombre des cas de Rougeole
+-   La rélation entre les rassemblement de masse et le nombre des cas de Rougeole
+
+## Modélisation de la prévision (ARIMA par zone)
+
+Une modélisation indépendante par zone de santé a été réalisée à l’aide d’un modèle ARIMA. Pour chaque zone, une prévision a été produite pour h = 4 semaines, avec estimation de l’incertitude via des intervalles de prédiction à 95%.
+
+### Le concept de série temporelle
+
+Une série chronologique (Siamba et al., 2023) est un ensemble séquentiel de données mesurées au fil du temps et est généralement composée de composantes de tendance, cycliques, saisonnières et irrégulières (aléatoires).
+
+Un modèle autorégressif (AR) est un type de processus aléatoire utilisé pour décrire certains processus variant dans le temps au sein d'une série temporelle. L'idée de base des modèles AR est que la valeur actuelle d'une série Y t peut être expliquée linéairement par une fonction de p valeurs passées, c'est-à-dire Yt−1 , Yt−2 +,…,+ Yt−p .
+
+```{r}
+knitr::include_graphics(f_ar1)
+```
+
+
+Un modèle de moyenne mobile (MM) exploite la dépendance entre une valeur observée et l'erreur résiduelle d'un modèle de moyenne mobile appliqué aux observations décalées. Cela implique que la variable de sortie dépend linéairement des valeurs actuelles et passées d'un terme stochastique.
+
+
+```{r}
+knitr::include_graphics(f_ma2)
+```
+
+### Modèles autorégressifs intégrés à moyenne mobile (ARIMA)
+
+Un modèle ARIMA non saisonnier ( p , d , q ) est une classe de processus stochastiques dont les fonctions d'autocovariance dépendent d'un nombre fini de paramètres inconnus (Siamba et al., 2023). Le modèle ARIMA ne peut être appliqué que lorsqu'une série est stationnaire, ce qui peut être obtenu en différenciant la série.  p est le nombre de termes AR, d le nombre de différences non saisonnières et q le nombre d'erreurs de prévision retardées
+
+Généralement, un processus ARIMA d'ordres p , d et q peut être représenté mathématiquement comme suit :
+
+```{r}
+knitr::include_graphics(f_arima)
+```
+
+
+## Construction du score hotspot (priorisation)
+
+Un score composite de hotspot a été calculé pour chaque zone à partir d’une fenêtre récente de 3 semaines, combinant : • incidence récente : moyenne des cas sur 3 semaines, • tendance récente : pente sur 3 semaines (régression linéaire simple), • stabilité/qualité : complétude de la zone. Les composantes ont été standardisées (z-scores) puis combinées avec des pondérations pragmatiques (incidence dominante). Le classement final a été résumé par un Top-10 hotspots.
+
+```         
+          Score = 0.5  Zincidence + 0.3  Zpente + 0.2  Zcomplétude
+          
+```
+
+## Déclencheurs d’alerte
+
+Des règles décisionnelles simples ont été définies afin de classer les zones selon trois niveaux : • ALERTE (HOTSPOT) : incidence supérieure au 90ᵉ percentile historique et croissance ≥ 20 % ; • WATCH : une seule des deux conditions est remplie ; • ROUTINE : aucune condition remplie. Ces déclencheurs visent à appuyer la prise de décision opérationnelle en surveillance.
+
+# RESULTATS
+
+## I. Présentation des analyses bivariées
+
+### La rélation entre la quantité des précipitation et le nombre des cas de Rougeole
+
+```{r}
+knitr::include_graphics(f_rain)
+```
+
+Figure 3: Cas corrigés de rougeole et pluviométrie hebdomadaire (Lag de transmission)
+
+Les cas commencent à augmenter après la période de fortes pluies, suggérant un effet retardé possible des précipitations sur la transmission (via promiscuité, mobilité et conditions environnementales). En fin d’année, la hausse des cas malgré une baisse relative des pluies indique que la dynamique épidémique n’est pas expliquée par la pluie seule
+
+### La rélation entre l'ouverture des écoles et le nombre des cas de Rougeole
+
+```{r}
+knitr::include_graphics(f_school)
+```
+
+Il y a une augmentation marquée des cas de rougeole pendant les périodes d’ouverture des écoles (bandes vertes). Après chaque reprise scolaire, les cas corrigés augmentent rapidement, suggérant un rôle amplificateur des contacts scolaires dans la transmission.
+
+```{r}
+knitr::include_graphics(f_mass)
+```
+
+Figure 5: : Cas corrigés de rougeole et périodes de rassemblements de masse à Kinshasa
+
+les pics de cas de rougeole surviennent souvent après des périodes de rassemblements de masse (bandes violettes). Ces événements semblent précéder ou coïncider avec des accélérations de la transmission, indiquant un effet amplificateur des contacts intenses et ponctuels.
+
+## II Présentation des résultats du Modèle ARIMA
+
+### Prévision des cas dans les 2 à 4 semaines suivante
+
+```{r}
+knitr::include_graphics(arima_1)
+```
+Les prévisions ARIMA indiquent des niveaux de cas élevés et persistants, particulièrement à Kisenso et Limete, sans signal clair de baisse.Les zones Kalamu, Masina et Matete présentent des niveaux intermédiaires mais instables, compatibles avec des pics à court terme.
+
+```{r}
+knitr::include_graphics(arima_2)
+```
+Une poursuite de niveaux élevés à Ngaliema et Ndjili, avec une tendance centrale stable à légèrement croissante. Les zones Mont-Ngafula, Nsele et Selembao montrent des niveaux intermédiaires
+
+### Score de prediction des hotspot
+
+incidence récente (2–3 semaines) + tendance (pente) + complétude des données
+
+```{r}
+knitr::include_graphics(f_tab_top10)
+```
+Les résultats du score hotspot montrent que Kisenso et Ngaliema concentrent actuellement la plus forte pression épidémique, portée principalement par une incidence récente élevée, malgré une tendance récente plutôt à la baisse. Limete et Ndjili présentent également une situation préoccupante mais de moindre intensité, avec une incidence élevée compensée par une diminution des cas. À l’inverse, les autres zones affichent des scores faibles ou négatifs,
+
+### Carte – Score hotspot
+
+```{r}
+knitr::include_graphics(f_map_score)
+```
+
+Cette carte met en évidence une hétérogénéité spatiale marquée du risque rougeole à Kinshasa, avec des scores hotspot les plus élevés concentrés dans les zones centrales, notamment Kisenso, Ngaliema, Limete et Ndjili
+
+### Tableau opérationnel (Top zones)
+
+```{r}
+knitr::include_graphics(f_tab_trig)
+```
+Ce tableau opérationnel montre que Ngaliema, Ndjili, Kisenso et Limete présentent une incidence actuelle supérieure à leur seuil historique P90, justifiant un niveau WATCH, malgré des tendances récentes globalement décroissantes (pentes négatives). Les prévisions ARIMA à 2–4 semaines indiquent des volumes attendus encore élevés dans ces zones, avec des intervalles de confiance larges, traduisant une incertitude substantielle à court terme. À l’inverse, Mont-Ngafula, Nsele et Matete restent classées ROUTINE, leurs incidences étant inférieures au P90 et leurs projections suggérant une pression épidémique plus modérée.
+
+### Carte – Niveaux d’alerte
+
+```{r}
+knitr::include_graphics(f_map_alert)
+
+```
+
+La carte montre une concentration de zones en niveau WATCH au centre de Kinshasa (Ngaliema, Ndjili, Kisenso, Limete), indiquant une pression épidémique nécessitant une surveillance renforcée, tandis que les autres zones restent en niveau ROUTINE.
+
+
+# DISCUSSION DES RESULTATS
+
+Les résultats fournissent des orientations décisionnelles claires pour la surveillance et la riposte contre la rougeole à Kinshasa : la transmission devrait rester élevée à court terme (2–4 semaines) dans plusieurs zones, en particulier Kisenso, Ngaliema, Limete et Ndjili, justifiant le maintien d’un niveau de vigilance renforcée (WATCH) malgré des tendances parfois décroissantes, car l’incidence demeure au-dessus des seuils historiques et les prévisions ARIMA n’indiquent pas de baisse franche. Les analyses bivariées montrent que la dynamique n’est pas expliquée par la pluviométrie seule, dont l’effet semble indirect et retardé, tandis que l’ouverture des écoles et les rassemblements de masse apparaissent comme des facteurs amplificateurs majeurs de la transmission, appelant une anticipation opérationnelle autour de ces périodes. Le score hotspot, combinant incidence récente, tendance et complétude, met en évidence une forte hétérogénéité spatiale avec une concentration du risque dans les zones centrales, ce qui plaide pour une priorisation géographique ciblée des actions plutôt qu’une réponse uniforme. Enfin, l’incertitude associée aux prévisions rappelle que ces outils doivent être utilisés comme appui à la décision dans un dispositif adaptatif de surveillance renforcée et de riposte graduée.
+
+L’augmentation des cas après les fortes pluies est compatible avec des mécanismes indirects (regroupement en milieux clos, perturbations de mobilité, conditions d’exposition et de contact), tandis que la hausse de fin d’année malgré la baisse relative des pluies indique que la transmission est surtout déterminée par des facteurs structurels tels que l’immunité populationnelle, la densité urbaine et l’intensité des contacts sociaux (Do & Mulholland, 2025; WHO, 2025). Par ailleurs, plusieurs travaux rappellent que certaines conditions microclimatiques (notamment l’humidité relative) peuvent influencer la persistance des virus respiratoires dans l’air, ce qui peut contribuer à amplifier la transmission lorsque les contacts sont élevés (Aganovic et al., 2022; Jia et al., 2023).
+Des études de dynamique de transmission montrent que les périodes de fermeture/vacances scolaires réduisent significativement les contacts et peuvent modifier la structure de la transmission, avec des reprises favorisant des accélérations épidémiques (Klinkenberg et al., 2018). Les travaux récents sur les réseaux de contacts (école-ménage-communauté) confirment que l’école peut agir comme “nœud” de diffusion lorsque l’immunité est hétérogène (Munday et al., 2024). Dans le contexte de Kinshasa, cette interprétation rejoint aussi les déterminants documentés lors de l’épidémie de 2022 (ex. gaps de vaccination, exposition accrue, et facteurs opérationnels), qui renforcent l’idée que l’intensification des contacts chez les enfants scolarisés peut accélérer la propagation quand la couverture vaccinale effective est insuffisante(Matondo et al., 2024).
+Les cadres de santé publique dédiés aux mass gatherings soulignent que le risque de flambées de maladies transmissibles augmente avec la promiscuité, la ventilation insuffisante et la forte connectivité des participants(WHO, 2015).
+
+Concernant la prévision ARIMA à 2–4 semaines, la persistance de niveaux élevés à Kisenso, Limete, Ngaliema et Ndjili suggère une pression de transmission maintenue à court terme.
+L’utilisation d’un modèle ARIMA pour la prévision à court terme (2–4 semaines) de la rougeole s’inscrit dans une approche largement documentée dans la littérature épidémiologique comme outil pragmatique d’aide à la décision, particulièrement adapté aux systèmes de surveillance de routine disposant de séries temporelles hebdomadaires (Stoian et al., 2025). Plusieurs études montrent que, pour des maladies hautement transmissibles comme la rougeole, les modèles ARIMA sont performants pour capter l’inertie temporelle, l’autocorrélation et les fluctuations récentes, offrant ainsi des projections utiles à court terme, même en l’absence d’intégration explicite de covariables explicatives(Siamba et al., 2023).
+
+Les niveaux élevés et persistants projetés dans certaines zones de santé sont cohérents avec les résultats de travaux récents indiquant que les prévisions ARIMA tendent à prolonger la pression épidémique récente lorsque la série ne montre pas de rupture structurelle nette(Stoian et al., 2025). Cette propriété, souvent considérée comme une limite en termes d’interprétation causale, constitue néanmoins un avantage opérationnel : elle permet d’anticiper la charge de cas imminente dans un contexte où les déterminants structurels (poches de susceptibilité, densité urbaine, intensité des contacts) évoluent lentement(Do & Mulholland, 2025). Des analyses comparatives menées en Chine et en Afrique de l’Est ont montré que, sur des horizons de 2 à 6 semaines, les performances prédictives des modèles ARIMA sont comparables, voire supérieures, à celles de modèles plus complexes lorsque la qualité des données est hétérogène (Siamba et al., 2023).
+
+## LIMITE
+
+La limite principale de notre étude est que les prévisions reposent sur des données de surveillance agrégées et imparfaites, avec retards de notification, sous-déclaration
+
+## CONCLUSION
+
+Cette étude montre que l’utilisation d’un modèle ARIMA simple, appliqué à des données de surveillance corrigées, permet de produire des prévisions opérationnelles à court terme (2–4 semaines) de la rougeole à Kinshasa et d’identifier précocement les zones sous pression épidémique. Le couplage des prévisions avec un score hotspot et des déclencheurs d’alerte fournit un appui concret à la priorisation des actions de riposte, malgré une incertitude liée à la qualité et à la complétude des données. L’approche proposée est reproductible, peu coûteuse et directement intégrable dans la surveillance de routine pour soutenir la prise de décision en santé publique.
+
+## REFERENCES
+
+
+1. Benn, C. S., & Aaby, P. (2023). Measles vaccination and reduced child mortality : Prevention of immune amnesia or beneficial non-specific effects of measles vaccine? The Journal of Infection, 87(4), 295‑304. https://doi.org/10.1016/j.jinf.2023.07.010
+
+2. Measles. (s. d.). Consulté 3 février 2026, à l’adresse https://www.who.int/news-room/fact-sheets/detail/measles
+
+3. Latorre, N., & Blanes, M. (2013). Measles as a Reemerging Disease. Actas Dermo-Sifiliográficas, 104(6), 533‑534. https://doi.org/10.1016/j.adengl.2012.06.030
+
+4. Masresha, B. G., Dixon, M. G., Kriss, J. L., Katsande, R., Shibeshi, M. E., Luce, R., Fall, A., Dosseh, A. R. G. A., Byabamazima, C. R., Dabbagh, A. J., Goodson, J. L., & Mihigo, R. (2017). Progress Toward Measles Elimination—African Region, 2013–2016. Morbidity and Mortality Weekly Report, 66(17), 436‑443. https://doi.org/10.15585/mmwr.mm6617a2
+
+5. Aganovic, A., Bi, Y., Cao, G., Kurnitski, J., & Wargocki, P. (2022). Modeling the impact of indoor relative humidity on the infection risk of five respiratory airborne viruses. Scientific Reports, 12(1), 11481. https://doi.org/10.1038/s41598-022-15703-8
+
+6. Do, L. A. H., & Mulholland, K. (2025). Measles 2025. New England Journal of Medicine, 393(24), 2447‑2458. https://doi.org/10.1056/NEJMra2504516
+
+7. Jia, Y., Xu, Q., Zhu, Y., Li, C., Qi, C., She, K., Liu, T., Zhang, Y., & Li, X. (2023). Estimation of the relationship between meteorological factors and measles using spatiotemporal Bayesian model in Shandong Province, China. BMC Public Health, 23, 1422. https://doi.org/10.1186/s12889-023-16350-y
+
+8. Klinkenberg, D., Hahné, S. J. M., Woudenberg, T., & Wallinga, J. (2018). The Reduction of Measles Transmission During School Vacations. Epidemiology, 29(4), 562‑570. https://doi.org/10.1097/EDE.0000000000000841
+
+9. Matondo, F. S., Djemba, J. O., Kitoto, A. T., Ebbi, C. G., Mashimba, G. M., Mabika, K. K., Basadia, L. M., Magazani, A. N., Mulumbu, L. L., & Abikaa, A. I. (2024). Determinants of measles outbreak in the city of Kinshasa, Democratic Republic of the Congo in 2022 : A case-control study. Journal of Interventional Epidemiology and Public Health, 7(6). https://doi.org/10.11604/JIEPH.supp.2024.7.4.1503
+
+10. Munday, J. D., Atkins, K. E., Klinkenberg, D., Meurs, M., Fleur, E., Hahné, S. J., Wallinga, J., & Hoek, A. J. van. (2024). Estimating the risk and spatial spread of measles in populations with high MMR uptake : Using school-household networks to understand the 2013 to 2014 outbreak in the Netherlands. PLOS Medicine, 21(10), e1004466. https://doi.org/10.1371/journal.pmed.1004466
+
+11. Siamba, S., Otieno, A., & Koech, J. (2023). Application of ARIMA, and hybrid ARIMA Models in predicting and forecasting tuberculosis incidences among children in Homa Bay and Turkana Counties, Kenya. PLOS Digital Health, 2(2), e0000084. https://doi.org/10.1371/journal.pdig.0000084
+
+12. Stoian, V.-I., Stănescu, A., Debita, M., Ignat, M. D., Barbu, R. E., Matei, M. N., Baltă, A. A. Ștefania, Bulza, V., Baroiu, L., & Condratovici, C. P. (2025). Spatio-Temporal Modelling and Forecasting of the Prolonged Measles Outbreak in Romania : Insights and Challenges. Healthcare, 13(18), 2364. https://doi.org/10.3390/healthcare13182364
+
+13. WHO. (2015). Public health for mass gatherings : Key considerations. https://www.who.int/publications/i/item/public-health-for-mass-gatherings-key-considerations
+
+14. WHO, M. (2025). Measles deaths down 88% since 2000, but cases surge. https://www.who.int/news/item/28-11-2025-measles-deaths-down-88--since-2000--but-cases-surge
+
+
+

@@ -1,0 +1,246 @@
+---
+title: "Rougeole à Kinshasa"
+subtitle: "Prévision 2–4 semaines + score d’alerte hotspot"
+author: "BYAMUNGU_IBOLOBOLO_IMANI_LANDU_MBUILA"
+date: today
+format:
+  pptx:
+    slide-level: 2
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+
+library(knitr)
+
+
+FIGDIR <- normalizePath("../outputs/figures", winslash = "/", mustWork = FALSE)
+TABDIR <- normalizePath("../outputs/figures/images_tables",  winslash = "/", mustWork = FALSE)
+
+must_exist <- function(path) {
+  if (!file.exists(path)) stop("Fichier introuvable: ", path)
+  path
+}
+
+# Figures fixes
+f_qc_compl  <- must_exist(file.path(FIGDIR, "qc_completeness_hist.png"))
+f_qc_back   <- must_exist(file.path(FIGDIR, "qc_backlog_p99.png"))
+f_rain      <- must_exist(file.path(FIGDIR, "cases_eff_vs_rain_weekly.png"))
+f_school    <- must_exist(file.path(FIGDIR, "cases_eff_vs_school_open_weekly.png"))
+f_map_score <- must_exist(file.path(FIGDIR, "map_hotspots_score_labels.png"))
+f_map_alert <- must_exist(file.path(FIGDIR, "map_hotspots_alert_level_labels.png"))
+
+# Tables (images)
+f_tab_top10 <- must_exist(file.path(TABDIR, "table_top10.png"))
+f_tab_trig  <- must_exist(file.path(TABDIR, "table_triggers.png"))
+
+# Figures ARIMA attendues (10)
+arima_files <- list.files(FIGDIR, pattern = "^ARIMA_forecast_.*\\.png$", full.names = TRUE)
+if (length(arima_files) < 10) {
+  stop("Il manque des figures ARIMA_forecast_*.png dans: ", FIGDIR,
+       "\nTrouvées: ", length(arima_files))
+}
+
+# Listes explicites (stables)
+arima_slide1 <- file.path(
+  FIGDIR,
+  c(
+    "ARIMA_forecast_KALAMU.png",
+    "ARIMA_forecast_KISENSO.png",
+    "ARIMA_forecast_LIMETE.png",
+    "ARIMA_forecast_MASINA.png",
+    "ARIMA_forecast_MATETE.png"
+  )
+)
+
+arima_slide2 <- file.path(
+  FIGDIR,
+  c(
+    "ARIMA_forecast_MONT_NGAFULA.png",
+    "ARIMA_forecast_NDJILI.png",
+    "ARIMA_forecast_NGALIEMA.png",
+    "ARIMA_forecast_NSELE.png",
+    "ARIMA_forecast_SELEMBAO.png"
+  )
+)
+
+invisible(lapply(c(arima_slide1, arima_slide2), must_exist))
+
+
+```
+
+## Contexte et objectif
+
+-   Recrudescence de la rougeole à Kinshasa
+
+-   Besoin d’un outil **opérationnel**
+
+-   Anticiper les **2–4 prochaines semaines**
+
+-   Prioriser **logistique et supervision**
+
+## Question opérationnelle Comment produire:
+
+Comment produire :
+
+-   une prévision à court terme (2–4 semaines)
+
+-   un score hotspot par zone de santé
+
+-   des déclencheurs simples d’alerte ?
+
+## Données utilisées
+
+-   Cas hebdomadaires par zone de santé
+
+-   Niveau : zone – semaine
+
+-   Correction du retard de notification (nowcasting simple)
+
+-   Données agrégées et contrôlées (QC)
+
+## Contrôle qualité – complétude
+
+```{r}
+knitr::include_graphics(f_qc_compl)
+
+```
+
+## Contrôle qualité – Backlog
+
+```{r}
+knitr::include_graphics(f_qc_back)
+
+```
+
+## Impact de la quantité des précipitations sur les cas
+
+```{r}
+knitr::include_graphics(f_rain)
+
+```
+
+## Impact de l'ouverture des écoles sur les cas
+
+```{r}
+knitr::include_graphics(f_school)
+```
+
+## Approche méthodologique
+
+-   Séries temporelles par zone
+
+-   Modèle ARIMA simple
+
+-   Prévisions à 4 semaines
+
+-   Incertitude (IC 95 %)
+
+-   Score hotspot composite
+
+## Score hotspot (principe)
+
+Score basé sur :
+
+-   Incidence récente (3 semaines)
+
+-   Tendance (pente)
+
+-   Complétude des données
+
+Combinaison standardisée (z-score)
+
+## Prévisions de cas dans 2–4 semaines suivante (Top-10 Zones de santé) + IC95%
+
+```{r}
+library(magick)
+
+# Lire + redimensionner
+im_list <- lapply(arima_slide1, image_read)
+im_list <- lapply(im_list, image_scale, "1600x")
+blank <- image_blank(1600, 900, "white")
+
+grid <- c(im_list, list(blank))
+
+montage1 <- image_montage(
+  image_join(grid),
+  tile = "3x2",
+  geometry = "1000x560+10+10"
+)
+
+out1 <- file.path(FIGDIR, "ARIMA_grid_1.png")
+image_write(montage1, path = out1, format = "png")
+knitr::include_graphics(out1)
+
+```
+
+## Prévisions de cas dans 2–4 semaines suivante (Top-10 Zones de santé) + IC95%
+
+```{r}
+
+library(magick)
+
+im_list <- lapply(arima_slide2, image_read)
+im_list <- lapply(im_list, image_scale, "1600x")
+blank <- image_blank(1600, 900, "white")
+
+grid <- c(im_list, list(blank))
+
+montage2 <- image_montage(
+  image_join(grid),
+  tile = "3x2",
+  geometry = "1000x560+10+10"
+)
+
+out2 <- file.path(FIGDIR, "ARIMA_grid_2.png")
+image_write(montage2, path = out2, format = "png")
+knitr::include_graphics(out2)
+
+
+
+
+```
+
+## Score de prediction des hotspot
+
+incidence récente (2–3 semaines) + tendance (pente) + complétude des données
+
+```{r}
+knitr::include_graphics(f_tab_top10)
+
+```
+
+## Carte – Score hotspot
+
+```{r}
+
+knitr::include_graphics(f_map_score)
+
+
+```
+
+## Tableau opérationnel (Top zones)
+
+```{r}
+
+knitr::include_graphics(f_tab_trig)
+
+```
+
+## Carte – Niveaux d’alerte
+
+```{r}
+knitr::include_graphics(f_map_alert)
+
+```
+
+## Recommandations
+
+- Vaccination de masse dans les zones prioritaires (Ngaliema et Kisenso)
+- Isolement des cas pour limiter les contacts
+- Communication et sensibilisation sur les mesures de protection dans la communauté et au niveau des écoles 
+_ Renforcer la prise en charge clinique 
+

@@ -1,0 +1,1470 @@
+---
+title: "Projet: Rougeole à Kinshasa: — Prévision 2–4 semaines + score hotspot + déclencheurs"
+author: "GROUPE_3"
+format: html
+editor: visual
+---
+
+## 
+
+## OBJECTIFS
+
+\# 1) QC minimal + régularisation (zone–semaine)
+
+\# 2) (Optionnel) Nowcasting simple via p_delay0 (si fichier delay fourni)
+
+\# 3) Prévisions ARIMA par zone (h = 4) avec intervalles 80% et 95%
+
+\# 4) Score hotspot (incidence 3 semaines, pente, complétude)
+
+\# 5) Déclencheurs (ALERTE/WATCH/ROUTINE): incidence \> P90 & croissance \>= 20%
+
+\# 6) Outputs: top-10, figures, tableau opérationnel, cartes
+
+```{r}
+getwd()
+```
+
+```{r}
+rm(list = ls())
+# ===============================
+# 0) Packages (installation auto)
+# ===============================
+pkgs <- c(
+  "here","readr","dplyr","lubridate","stringr","ggplot2","tsibble",
+  "fable","fabletools","feasts","tidyr","scales"
+)
+
+to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(to_install) > 0) install.packages(to_install, dependencies = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+
+```
+
+```{r}
+# ===============================
+# 1) Racine + dossiers (reproductible)
+# ===============================
+project_root <- here::here()
+cat("📌 Racine projet :", project_root, "\n")
+
+DATA_RAW <- here::here("data_raw")
+DATA_CLEAN <- here::here("data_clean")
+OUTDIR   <- here::here("outputs","tables")
+FIGDIR   <- here::here("outputs", "figures")
+
+dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIGDIR, showWarnings = FALSE, recursive = TRUE)
+
+
+```
+
+```{r}
+# Horizon prévision
+H <- 4
+
+# Hotspot / déclencheurs
+K <- 3          # fenêtre récente: 3 semaines
+X <- 0.20       # croissance >= 20%
+COMP_MIN <- 0.60 # complétude minimale pour inclure une zone (pragmatique)
+
+# Choix variable utilisée pour le modèle:
+# - "cases_eff" si nowcast construit, sinon "cases_reported"
+CASE_FOR_MODEL <- "cases_eff"
+
+```
+
+```{r}
+# ===============================
+# 2) Fichiers d’entrée
+# ===============================
+file_cases <- file.path(DATA_RAW, "measles_weekly_zone_cases_reported_now_mock.csv")
+file_delay <- file.path(DATA_RAW, "reporting_delay_distribution_weekly_mock.csv") # optionnel
+file_cov   <- file.path(DATA_RAW, "weekly_covariates_mock.csv")                   # optionnel
+
+if (!file.exists(file_cases)) stop("Fichier cas introuvable: ", file_cases)
+if (file.exists(file_delay)) message("✅ delay trouvé") else message("ℹ️ delay absent (OK)")
+if (file.exists(file_cov))   message("✅ covariables trouvées") else message("ℹ️ covariables absentes (OK)")
+
+
+x <- read_csv2(file_cases, show_col_types = FALSE)
+names(x) <- trimws(names(x))
+
+
+```
+
+```{r}
+# Détection simple des colonnes
+nms <- names(x)
+week_col  <- nms[grepl("week|date|semaine", nms, ignore.case = TRUE)][1]
+zone_col  <- nms[grepl("health_zone|zone|zs|aire", nms, ignore.case = TRUE)][1]
+cases_col <- nms[grepl("cases|cas", nms, ignore.case = TRUE)][1]
+
+if (is.na(week_col) || is.na(zone_col) || is.na(cases_col)) {
+  stop("Colonnes non détectées. Vérifie names(x) et adapte week_col/zone_col/cases_col.")
+}
+
+df <- x %>%
+  rename(
+    week = all_of(week_col),
+    health_zone = all_of(zone_col),
+    cases_reported = all_of(cases_col)
+  ) %>%
+  mutate(
+    health_zone = str_squish(str_to_upper(as.character(health_zone))),
+    week_chr = str_trim(as.character(week)),
+    # IMPORTANT: vos dates sont du type "06/01/2025" -> on suppose dmy()
+    week = suppressWarnings(dmy(week_chr)),
+    cases_reported = suppressWarnings(as.numeric(cases_reported))
+  ) %>%
+  select(health_zone, week, cases_reported)
+
+```
+
+```{r}
+# ===============================
+# 3) QC minimal (dates / doublons / valeurs)
+# ===============================
+qc_dates <- df %>%
+  summarise(
+    n_rows = n(),
+    n_week_na = sum(is.na(week)),
+    n_zone_na = sum(is.na(health_zone) | health_zone == ""),
+    n_cases_na = sum(is.na(cases_reported)),
+    n_cases_neg = sum(!is.na(cases_reported) & cases_reported < 0),
+    min_week = ifelse(all(is.na(week)), NA, min(week, na.rm = TRUE)),
+    max_week = ifelse(all(is.na(week)), NA, max(week, na.rm = TRUE))
+  )
+print(qc_dates)
+
+```
+
+```{r}
+# Doublons zone-week -> agrégation prudente (somme)
+df1 <- df %>%
+  filter(!is.na(week), health_zone != "") %>%
+  group_by(health_zone, week) %>%
+  summarise(cases_reported = sum(cases_reported, na.rm = TRUE), .groups = "drop")
+
+# Complétude par zone sur la grille observée (avant fill_gaps)
+qc_compl <- df1 %>%
+  group_by(health_zone) %>%
+  summarise(
+    n_weeks = n_distinct(week),
+    n_obs = sum(!is.na(cases_reported)),
+    completeness = n_obs / n_weeks,
+    total_cases = sum(cases_reported, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(completeness)
+
+write_csv(qc_compl, file.path(DATA_CLEAN, "qc_completeness_by_zone.csv"))
+
+```
+
+```{r}
+# ===============================
+# QC: Histogramme complétude (avec couleurs) + lignes 60% et 80%
+# ===============================
+
+p_compl <- ggplot(qc_compl, aes(x = completeness)) +
+  # Couleur des barres selon seuils
+  geom_histogram(
+    aes(fill = case_when(
+      completeness < 0.60 ~ "<60%",
+      completeness < 0.80 ~ "60–79%",
+      TRUE ~ "≥80%"
+    )),
+    bins = 20,
+    color = "white"
+  ) +
+  # Lignes de référence
+  geom_vline(xintercept = 0.60, linetype = "dashed", linewidth = 1) +
+  geom_vline(xintercept = 0.80, linetype = "dashed", linewidth = 1) +
+  # Axes et légende
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(
+    values = c("<60%" = "firebrick", "60–79%" = "goldenrod", "≥80%" = "seagreen"),
+    name = "Niveau"
+  ) +
+  labs(
+    title = "Complétude des données par zone",
+    x = "Complétude",
+    y = "Nombre de zones"
+  ) +
+  theme_minimal()
+
+print(p_compl)
+ggsave(file.path(FIGDIR, "qc_completeness_hist.png"), p_compl, width = 10, height = 4, dpi = 250)
+
+```
+
+```{r}
+# ===============================
+# 4) Outliers/backlog (global) — diagnostic simple P99
+# ===============================
+ts_week <- df1 %>%
+  group_by(week) %>%
+  summarise(cases = sum(cases_reported, na.rm = TRUE), .groups = "drop") %>%
+  arrange(week)
+
+p99 <- quantile(ts_week$cases, 0.99, na.rm = TRUE)
+ts_week <- ts_week %>%
+  mutate(backlog_flag = cases > p99)
+
+p_backlog <- ggplot(ts_week, aes(x = week, y = cases)) +
+  geom_col(aes(fill = backlog_flag)) +
+  labs(title = "Cas hebdomadaires (global) — backlog suspect (P99)", x = "Semaine", y = "Cas", fill = "")
+
+p_backlog
+
+ggsave(file.path(FIGDIR, "qc_backlog_p99.png"), p_backlog, width = 10, height = 4, dpi = 250)
+
+
+```
+
+```{r}
+# ===============================
+# 5) (Optionnel) Nowcasting simple via p_delay0
+# ===============================
+# Si le fichier delay n’existe pas, on garde cases_eff = cases_reported
+df1_nowcast <- df1 %>%
+  mutate(cases_eff = cases_reported)
+
+if (file.exists(file_delay)) {
+  
+  delay <- read_csv2(file_delay, show_col_types = FALSE)
+  names(delay) <- trimws(names(delay))
+  
+  delay <- delay %>%
+    rename(
+      p_delay0 = any_of(c("p_delay0", "delay0")),
+      p_delay1 = any_of(c("p_delay1", "delay1")),
+      p_delay2 = any_of(c("p_delay2", "delay2")),
+      p_delay3 = any_of(c("p_delay3", "delay3")),
+      week = any_of(c("week", "date", "semaine"))
+    )
+  
+  # Parsing date (on essaie ymd puis dmy)
+  delay_w <- delay %>%
+    mutate(
+      week_chr = str_trim(as.character(week)),
+      week = suppressWarnings(ymd(week_chr)),
+      week = if_else(is.na(week), suppressWarnings(dmy(week_chr)), week),
+      p_delay0 = suppressWarnings(as.numeric(p_delay0)),
+      p_delay1 = suppressWarnings(as.numeric(p_delay1)),
+      p_delay2 = suppressWarnings(as.numeric(p_delay2)),
+      p_delay3 = suppressWarnings(as.numeric(p_delay3))
+    ) %>%
+    select(-week_chr) %>%
+    group_by(week) %>%
+    summarise(
+      p_delay0 = mean(p_delay0, na.rm = TRUE),
+      p_delay1 = mean(p_delay1, na.rm = TRUE),
+      p_delay2 = mean(p_delay2, na.rm = TRUE),
+      p_delay3 = mean(p_delay3, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      # plancher pour éviter division explosive
+      p_delay0_eff = pmax(p_delay0, 0.20)
+    )
+  
+  df1_nowcast <- df1 %>%
+    left_join(delay_w %>% select(week, p_delay0_eff), by = "week") %>%
+    mutate(
+      cases_nowcast = if_else(!is.na(p_delay0_eff) & p_delay0_eff > 0,
+                              cases_reported / p_delay0_eff, NA_real_)
+    )
+  
+  # Correction sur les 3 DERNIÈRES semaines (logique nowcasting)
+  last_weeks_all <- df1_nowcast %>%
+    distinct(week) %>%
+    arrange(desc(week)) %>%
+    slice_head(n = 3) %>%
+    pull(week)
+  
+  df1_nowcast <- df1_nowcast %>%
+    mutate(
+      is_recent = week %in% last_weeks_all,
+      cases_eff = if_else(is_recent, cases_nowcast, cases_reported)
+    ) %>%
+    select(health_zone, week, cases_reported, cases_eff)
+  
+} else {
+  message("⚠️ Fichier delay absent -> cases_eff = cases_reported (pas de nowcasting).")
+}
+
+write_csv(df1_nowcast, file.path(DATA_CLEAN, "data_cleaning_nowcast.csv"))
+
+```
+
+```{r}
+#==========================================
+#QUELQUES OBSERVATIONS (EFFET DES PRECIPITATIONS ET OUVERTURE DES ECOLES SUR LES CAS)
+#===========================================
+
+project_root <- here::here()
+DATA_RAW <- here::here("data_raw")
+
+file_cov <- file.path(DATA_RAW, "weekly_covariates_mock.csv")
+
+if (!file.exists(file_cov)) {
+  message("ℹ️ Fichier covariables absent -> bloc pluie/écoles ignoré : ", file_cov)
+} else {
+  
+  # -------------------------
+  # 1) Import weekly_covariates (robuste)
+  # -------------------------
+  weekly_covariates_raw <- readr::read_csv2(file_cov, show_col_types = FALSE)
+  
+  # Nettoyer noms colonnes
+  names(weekly_covariates_raw) <- stringr::str_trim(names(weekly_covariates_raw))
+  
+  # Vérifier colonnes minimales attendues
+  stopifnot(all(c("week", "rain_mm", "school_open") %in% names(weekly_covariates_raw)))
+  
+  # Parser dates (ymd -> dmy -> mdy)
+  parse_week <- function(x) {
+    x <- stringr::str_trim(as.character(x))
+    d <- suppressWarnings(lubridate::ymd(x))
+    d <- dplyr::if_else(is.na(d), suppressWarnings(lubridate::dmy(x)), d)
+    d <- dplyr::if_else(is.na(d), suppressWarnings(lubridate::mdy(x)), d)
+    as.Date(d)
+  }
+  
+  weekly_covariates <- weekly_covariates_raw %>%
+    dplyr::mutate(
+      week = parse_week(week),
+      rain_mm = suppressWarnings(as.numeric(rain_mm)),
+      school_open = as.integer(school_open)
+    )
+  
+  # QC rapide
+  cat("\n=== QC covariables ===\n")
+  print(summary(weekly_covariates$week))
+  print(summary(weekly_covariates$rain_mm))
+  print(table(weekly_covariates$school_open, useNA = "ifany"))
+  
+  # (Ensuite, tu continues avec tes graphes en joignant sur week)
+}
+
+```
+
+```{r}
+# -------------------------
+# 1) Cas corrigés : base_finale ou df1_nowcast
+# -------------------------
+if (exists("base_finale")) {
+  dat_cases <- base_finale
+} else if (exists("df1_nowcast")) {
+  dat_cases <- df1_nowcast
+} else {
+  stop("Ni base_finale ni df1_nowcast n'existent en mémoire.")
+}
+
+stopifnot(all(c("week", "cases_eff") %in% names(dat_cases)))
+
+```
+
+```{r}
+# Agréger cases_eff toutes zones par semaine
+ts_eff <- dat_cases %>%
+  mutate(week = as.Date(week)) %>%
+  group_by(week) %>%
+  summarise(cases_eff = sum(cases_eff, na.rm = TRUE), .groups = "drop") %>%
+  arrange(week)
+
+
+
+
+# Joindre covariables
+ts_plot <- ts_eff %>%
+  left_join(weekly_covariates, by = "week") %>%
+  arrange(week)
+
+
+```
+
+```{r}
+# -------------------------
+# 2) Graphique A : Cas + pluie visible (barres rescalées + axe secondaire)
+# -------------------------
+max_cases <- max(ts_plot$cases_eff, na.rm = TRUE)
+max_rain  <- max(ts_plot$rain_mm, na.rm = TRUE)
+scale_factor <- ifelse(is.finite(max_rain) && max_rain > 0, max_cases / max_rain, 1)
+
+p_cases_rain <- ggplot(ts_plot, aes(x = week)) +
+  # Pluie en arrière-plan (barres)
+  geom_col(aes(y = rain_mm * scale_factor),
+           fill = "blue", alpha = 0.70, na.rm = TRUE) +
+  # Cas au premier plan
+  geom_line(aes(y = cases_eff),
+            color = "firebrick", linewidth = 1, na.rm = TRUE) +
+  scale_y_continuous(
+    name = "Cas corrigés",
+    sec.axis = sec_axis(~ . / scale_factor, name = "Pluie (mm)")
+  ) +
+  labs(
+    title = "Cas corrigés de rougeole et pluviométrie hebdomadaire",
+    subtitle = "Barres bleues = pluie (axe droit) ; ligne rouge = cas (axe gauche)",
+    x = "Semaine"
+  ) +
+  theme_minimal()
+
+print(p_cases_rain)
+
+```
+
+```{r}
+# -------------------------
+# 3) Graphique B : Cas + semaines écoles ouvertes (bandes vertes visibles)
+# -------------------------
+bands_school <- ts_plot %>%
+  filter(school_open == 1) %>%
+  mutate(xmin = week - days(3), xmax = week + days(3))
+
+p_cases_school <- ggplot(ts_plot, aes(x = week)) +
+  # Bandes vertes en arrière-plan
+  geom_rect(
+    data = bands_school,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "seagreen",
+    alpha = 0.70
+  ) +
+  # Cas au premier plan
+  geom_line(aes(y = cases_eff),
+            color = "firebrick", linewidth = 1, na.rm = TRUE) +
+  labs(
+    title = "Cas corrigés de rougeole et ouverture des écoles",
+    subtitle = "Bandes vertes = semaines avec écoles ouvertes",
+    x = "Semaine",
+    y = "Cas corrigés"
+  ) +
+  theme_minimal()
+
+print(p_cases_school)
+
+```
+
+```{r}
+# Dossier figures de sortie (relatif à la racine)
+FIGDIR <- here::here("outputs", "figures")
+dir.create(FIGDIR, recursive = TRUE, showWarnings = FALSE)
+
+# Export pluie (si l'objet existe)
+if (exists("p_cases_rain")) {
+  ggplot2::ggsave(
+    filename = file.path(FIGDIR, "cases_eff_vs_rain_weekly.png"),
+    plot = p_cases_rain,
+    width = 10,
+    height = 4.5,
+    dpi = 300
+  )
+} else {
+  message("ℹ️ p_cases_rain n'existe pas -> export pluie ignoré.")
+}
+
+# Export écoles (si l'objet existe)
+if (exists("p_cases_school")) {
+  ggplot2::ggsave(
+    filename = file.path(FIGDIR, "cases_eff_vs_school_open_weekly.png"),
+    plot = p_cases_school,
+    width = 10,
+    height = 4.5,
+    dpi = 300
+  )
+} else {
+  message("ℹ️ p_cases_school n'existe pas -> export écoles ignoré.")
+}
+
+# Vérification: où ça a été écrit ?
+cat("✅ Figures écrites dans :", normalizePath(FIGDIR), "\n")
+print(list.files(FIGDIR, pattern = "cases_eff_vs_.*\\.png$", full.names = TRUE))
+
+
+```
+
+```{r}
+#====================================
+### Graphique 3 RASSEMBRLEMENT DE MASSE
+#======================================
+# Jeu de données attendu : ts_join
+# Colonnes minimales :
+# week (Date), cases_eff (numeric), mass_gathering (0/1)
+
+ts_plot <- ts_plot %>%
+  mutate(
+    week = as.Date(week),
+    mass_gathering = as.numeric(mass_gathering)
+  )
+
+p_cases_mass <- ggplot(ts_plot, aes(x = week)) +
+  
+  # --- Rassemblements de masse en arrière-plan ---
+  geom_rect(
+    data = ts_plot %>%
+      filter(!is.na(mass_gathering) & mass_gathering == 1),
+    aes(
+      xmin = week - days(3),
+      xmax = week + days(3),
+      ymin = -Inf,
+      ymax = Inf,
+      fill = "Mass gathering"
+    ),
+    inherit.aes = FALSE,
+    alpha = 0.70
+  ) +
+  
+  # --- Cas corrigés au premier plan (AVEC légende) ---
+  geom_line(
+    aes(y = cases_eff, color = "Cas corrigés"),
+    linewidth = 1,
+    na.rm = TRUE
+  ) +
+  
+  scale_fill_manual(
+    name = "",
+    values = c("Mass gathering" = "purple4")
+  ) +
+  
+  scale_color_manual(
+    name = "",
+    values = c("Cas corrigés" = "firebrick")
+  ) +
+  
+  labs(
+    title = "Cas de Rougeole et rassemblements de masse",
+    subtitle = "Bandes violettes = semaines avec rassemblements de masse",
+    x = "Semaine",
+    y = "Nombre de cas corrigés"
+  ) +
+  
+  theme_minimal()
+
+print(p_cases_mass)
+
+```
+
+```{r}
+# ==========================================================
+# VACCINATION — Reproductible (chemins relatifs + here)
+# ==========================================================
+
+# Dossiers standard du projet
+DATA_RAW <- here("data_raw")
+FIGDIR   <- here("outputs", "figures")
+dir.create(FIGDIR, recursive = TRUE, showWarnings = FALSE)
+
+must_exist <- function(path) {
+  if (!file.exists(path)) stop("Fichier introuvable: ", path)
+  path
+}
+
+```
+
+```{r}
+# -------------------------
+# 1) Import vaccination
+# -------------------------
+vacc <- read_csv2(
+  must_exist(file.path(DATA_RAW, "vaccination_coverage_mock.csv")),
+  show_col_types = FALSE
+) %>%
+  mutate(
+    health_zone = str_squish(str_to_upper(as.character(health_zone)))
+  )
+
+# Si year n'existe pas, on fixe une année de référence (ex. 2025)
+if (!("year" %in% names(vacc))) vacc <- vacc %>% mutate(year = 2025L)
+
+
+```
+
+```{r}
+# -------------------------
+# 2) MCV1 (ranking + top10 best/worst)
+# -------------------------
+stopifnot("mcv1_cov" %in% names(vacc))
+
+vacc_use <- vacc %>%
+  transmute(
+    health_zone,
+    year = as.integer(year),
+    coverage = as.numeric(mcv1_cov)
+  )
+
+year_focus <- max(vacc_use$year, na.rm = TRUE)
+
+vacc_rank <- vacc_use %>%
+  filter(year == year_focus, !is.na(coverage))
+
+top10_best <- vacc_rank %>%
+  arrange(desc(coverage)) %>%
+  slice_head(n = 10)
+
+top10_worst <- vacc_rank %>%
+  arrange(coverage) %>%
+  slice_head(n = 10)
+
+# Graphique principal MCV1
+p_vacc_rank <- ggplot(vacc_rank, aes(x = reorder(health_zone, coverage), y = coverage)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = paste0("Couverture vaccinale MCV1 par zone de santé (", year_focus, ")"),
+    subtitle = "Classement des zones selon la couverture",
+    x = "Zone de santé",
+    y = "Couverture MCV1 (%)"
+  ) +
+  theme_minimal()
+
+print(p_vacc_rank)
+
+```
+
+```{r}
+# Top 10 mieux vaccinées (MCV1)
+p_vacc_top10_best <- ggplot(top10_best, aes(x = reorder(health_zone, coverage), y = coverage)) +
+  geom_col(fill = "darkgreen") +
+  coord_flip() +
+  labs(
+    title = "Top 10 des zones de santé les mieux vaccinées (MCV1)",
+    x = "Zone de santé",
+    y = "Couverture (%)"
+  ) +
+  theme_minimal()
+
+print(p_vacc_top10_best)
+
+```
+
+```{r}
+# Top 10 moins vaccinées (MCV1)
+p_vacc_top10_worst <- ggplot(top10_worst, aes(x = reorder(health_zone, coverage), y = coverage)) +
+  geom_col(fill = "firebrick") +
+  coord_flip() +
+  labs(
+    title = "Top 10 des zones de santé les moins vaccinées (MCV1)",
+    x = "Zone de santé",
+    y = "Couverture (%)"
+  ) +
+  theme_minimal()
+
+print(p_vacc_top10_worst)
+
+```
+
+```{r}
+# (Optionnel) Export figures
+ggsave(file.path(FIGDIR, paste0("vacc_MCV1_rank_", year_focus, ".png")),
+       p_vacc_rank, width = 10, height = 6, dpi = 300)
+ggsave(file.path(FIGDIR, paste0("vacc_MCV1_top10_best_", year_focus, ".png")),
+       p_vacc_top10_best, width = 10, height = 6, dpi = 300)
+ggsave(file.path(FIGDIR, paste0("vacc_MCV1_top10_worst_", year_focus, ".png")),
+       p_vacc_top10_worst, width = 10, height = 6, dpi = 300)
+
+```
+
+```{r}
+# -------------------------
+# 3) MCV2 (si colonne disponible)
+# -------------------------
+if ("mcv2_cov" %in% names(vacc)) {
+  
+  vacc_mcv2 <- vacc %>%
+    transmute(
+      health_zone,
+      year = as.integer(year),
+      mcv2_cov = as.numeric(mcv2_cov)
+    ) %>%
+    filter(!is.na(mcv2_cov))
+  
+  year_focus2 <- max(vacc_mcv2$year, na.rm = TRUE)
+  
+  vacc_mcv2_y <- vacc_mcv2 %>%
+    filter(year == year_focus2) %>%
+    arrange(desc(mcv2_cov))
+  
+  p_mcv2 <- ggplot(vacc_mcv2_y, aes(x = reorder(health_zone, mcv2_cov), y = mcv2_cov)) +
+    geom_col(fill = "steelblue") +
+    coord_flip() +
+    labs(
+      title = paste0("Couverture vaccinale MCV2 par zone de santé (", year_focus2, ")"),
+      x = "Zone de santé",
+      y = "Couverture MCV2 (%)"
+    ) +
+    theme_minimal()
+  
+  print(p_mcv2)
+  
+  ggsave(file.path(FIGDIR, paste0("vacc_MCV2_rank_", year_focus2, ".png")),
+         p_mcv2, width = 10, height = 6, dpi = 300)
+  
+} else {
+  message("⚠️ Colonne 'mcv2_cov' absente -> MCV2 non produit.")
+}
+
+```
+
+```{r}
+# ===============================
+# 6) Préparer série régulière zone–semaine (tsibble) 
+# ===============================
+# On exclut les zones très incomplètes (pragmatique)
+zones_keep <- qc_compl %>%
+  filter(completeness >= COMP_MIN) %>%
+  pull(health_zone)
+
+df_model <- df1_nowcast %>%
+  filter(health_zone %in% zones_keep) %>%
+  mutate(
+    health_zone = as.character(health_zone),
+    week = as.Date(week)
+  )
+
+```
+
+```{r}
+# Passage en yearweek (index hebdo) + complétion des semaines manquantes
+ts0 <- df_model %>%
+  transmute(
+    health_zone,
+    week = yearweek(week),
+    cases_eff = as.numeric(cases_eff),
+    cases_reported = as.numeric(cases_reported)
+  ) %>%
+  as_tsibble(key = health_zone, index = week) %>%
+  group_by_key() %>%
+  fill_gaps(.full = TRUE) %>%
+  ungroup()
+
+```
+
+```{r}
+# Imputation simple: interpolation linéaire des NA (si NA existent)
+# (vos séries contiennent surtout 0; cela ne modifie pas les zéros)
+ts0 <- ts0 %>%
+  group_by_key() %>%
+  mutate(
+    y = .data[[CASE_FOR_MODEL]],
+    y = if (all(is.na(y))) 0 else y,
+    y = ifelse(
+      is.na(y),
+      approx(x = as.numeric(week), y = y, xout = as.numeric(week), rule = 2, ties = "ordered")$y,
+      y
+    ),
+    y = pmax(y, 0)  # évite valeurs négatives dues à l'interpolation
+  ) %>%
+  ungroup()
+
+```
+
+```{r}
+# ===============================
+# 7) ARIMA par zone + Prévision 1–4 semaines (avec intervalles)
+# ===============================
+fit_arima <- ts0 %>%
+  model(arima = ARIMA(y))
+
+fc_arima <- fit_arima %>%
+  forecast(h = H)
+
+# Prévisions avec IC 80% et 95% (objets NUMERIQUES pour calculs)
+fc_table <- fc_arima %>%
+  hilo(level = c(80, 95)) %>%
+  as_tibble() %>%
+  mutate(week = as.Date(week)) %>%
+  transmute(
+    health_zone = as.character(health_zone),
+    week,
+    mean = as.numeric(.mean),
+    lo80 = as.numeric(`80%`$lower),
+    hi80 = as.numeric(`80%`$upper),
+    lo95 = as.numeric(`95%`$lower),
+    hi95 = as.numeric(`95%`$upper)
+  )
+
+```
+
+```{r}
+# Export CSV avec 2 décimales VISIBLES (colonnes converties en texte formaté)
+fc_table_out <- fc_table %>%
+  mutate(across(where(is.numeric), ~ sprintf("%.2f", .x)))
+
+readr::write_csv(
+  fc_table_out,
+  file.path(OUTDIR, "forecast_arima_allzones_h1_4.csv")
+)
+
+```
+
+```{r}
+# ===============================
+# 8) Score hotspot (3 semaines) : incidence + pente + complétude
+# ===============================
+dfN <- df1_nowcast %>%
+  mutate(
+    health_zone = as.character(health_zone),
+    week = as.Date(week),
+    cases_eff = as.numeric(cases_eff)
+  ) %>%
+  filter(health_zone %in% zones_keep)
+
+last_weeks_obs <- dfN %>%
+  distinct(week) %>%
+  arrange(desc(week)) %>%
+  slice_head(n = K) %>%
+  pull(week)
+
+recent3 <- dfN %>%
+  filter(week %in% last_weeks_obs) %>%
+  group_by(health_zone) %>%
+  arrange(week) %>%
+  summarise(
+    incidence = mean(cases_eff, na.rm = TRUE),
+    growth3 = {
+      y <- cases_eff
+      if (length(y) < 2) NA_real_ else {
+        base <- first(y)
+        if (is.na(base) || base == 0) NA_real_ else (last(y) - base) / base
+      }
+    },
+    slope3 = {
+      y <- cases_eff
+      x <- seq_along(y)
+      if (length(y) < 2) 0 else as.numeric(coef(lm(y ~ x))[2])
+    },
+    .groups = "drop"
+  )
+
+compl_zone <- qc_compl %>%
+  filter(health_zone %in% zones_keep) %>%
+  select(health_zone, completeness)
+
+z <- function(v) {
+  s <- sd(v, na.rm = TRUE)
+  m <- mean(v, na.rm = TRUE)
+  if (is.na(s) || s == 0) rep(0, length(v)) else (v - m) / s
+}
+
+```
+
+```{r}
+# Objet NUMERIQUE pour calculs
+hotspot <- recent3 %>%
+  left_join(compl_zone, by = "health_zone") %>%
+  mutate(
+    z_inc  = z(incidence),
+    z_slope = z(slope3),
+    z_comp = z(completeness),
+    hotspot_score = 0.5*z_inc + 0.3*z_slope + 0.2*z_comp
+  ) %>%
+  arrange(desc(hotspot_score))
+
+top10_hotspots <- hotspot %>%
+  slice_head(n = 10)
+
+# Export CSV avec 2 décimales VISIBLES
+top10_hotspots_out <- top10_hotspots %>%
+  mutate(across(where(is.numeric), ~ sprintf("%.2f", .x)))
+
+readr::write_csv(
+  top10_hotspots_out,
+  file.path(OUTDIR, "top10_hotspots.csv")
+)
+
+```
+
+```{r}
+# ===============================
+# 9) Prévisions 2–4 semaines (Top-10) + IC95% au format texte (2 décimales)
+# ===============================
+top10_zones <- top10_hotspots$health_zone
+
+fc_top10 <- fc_table %>%
+  filter(health_zone %in% top10_zones) %>%
+  group_by(health_zone) %>%
+  arrange(week) %>%
+  slice_tail(n = 3) %>%  # horizons 2–4
+  summarise(
+    pred_sum_mean = sum(mean, na.rm = TRUE),
+    pred_sum_lo95 = sum(lo95, na.rm = TRUE),
+    pred_sum_hi95 = sum(hi95, na.rm = TRUE),
+    pred_max_mean = max(mean, na.rm = TRUE),
+    pred_max_lo95 = max(lo95, na.rm = TRUE),
+    pred_max_hi95 = max(hi95, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `pred_sum_2_4 (IC95%)` = sprintf("%.2f (%.2f-%.2f)", pred_sum_mean, pred_sum_lo95, pred_sum_hi95),
+    `pred_max_2_4 (IC95%)` = sprintf("%.2f (%.2f-%.2f)", pred_max_mean, pred_max_lo95, pred_max_hi95)
+  ) %>%
+  select(health_zone, `pred_sum_2_4 (IC95%)`, `pred_max_2_4 (IC95%)`)
+
+# score + prévisions (hotspot_score numérique, mais export en 2 décimales visibles)
+score_fc_top10_ci <- top10_hotspots %>%
+  select(health_zone, hotspot_score) %>%
+  left_join(fc_top10, by = "health_zone") %>%
+  arrange(desc(hotspot_score))
+
+score_fc_top10_ci_out <- score_fc_top10_ci %>%
+  mutate(
+    hotspot_score = sprintf("%.2f", hotspot_score)
+  )
+
+readr::write_csv(
+  score_fc_top10_ci_out,
+  file.path(OUTDIR, "top10_hotspots_plus_forecast_2_4w_IC95.csv")
+)
+
+# Affichage console (optionnel)
+score_fc_top10_ci
+
+```
+
+```{r}
+# ===============================
+# 10) Déclencheurs (ALERTE/WATCH/ROUTINE) — fenêtre 3 sem, X=20%
+# ===============================
+p90_zone <- dfN %>%
+  group_by(health_zone) %>%
+  summarise(p90 = quantile(cases_eff, 0.90, na.rm = TRUE), .groups = "drop")
+
+trigger <- recent3 %>%
+  left_join(p90_zone, by = "health_zone") %>%
+  mutate(
+    rule_inc = incidence > p90,
+    rule_growth = !is.na(growth3) & growth3 >= X,
+    alert_level = case_when(
+      rule_inc & rule_growth ~ "ALERTE (HOTSPOT)",
+      rule_inc | rule_growth ~ "WATCH",
+      TRUE ~ "ROUTINE"
+    )
+  )
+
+
+```
+
+```{r}
+# Tableau opérationnel final (Top-10)
+out <- trigger %>%
+  semi_join(top10_hotspots %>% select(health_zone), by = "health_zone") %>%
+  select(health_zone, incidence, p90, growth3, slope3, alert_level) %>%
+  left_join(fc_top10, by = "health_zone") %>%
+  select(
+    health_zone, incidence, p90, growth3, slope3,
+    `pred_sum_2_4 (IC95%)`, `pred_max_2_4 (IC95%)`,
+    alert_level
+  ) %>%
+  mutate(alert_level = factor(alert_level, levels = c("ALERTE (HOTSPOT)", "WATCH", "ROUTINE"))) %>%
+  arrange(alert_level, desc(incidence))
+
+print(out)
+readr::write_csv(
+  out,
+  file.path(OUTDIR, "trigger_scenarios_X20_window3_FINAL.csv")
+)
+
+
+
+```
+
+```{r}
+### CONERTIR CES TABLEAUX EN IMAGE
+
+library(here)
+library(readr)
+library(dplyr)
+library(gridExtra)
+library(gtable)
+library(grid)
+
+# Dossiers reproductibles
+OUTDIR <- here("outputs","tables")
+TABDIR <- here("outputs", "figures","images_tables")
+dir.create(TABDIR, recursive = TRUE, showWarnings = FALSE)
+
+```
+
+```{r}
+# Fonction: CSV -> PNG (tableau image) sans dépendance navigateur
+csv_to_png_table <- function(csv_path, png_path, title = NULL, digits = 2,
+                             width_px = 2200, height_px = 1200, res = 200) {
+  
+  stopifnot(file.exists(csv_path))
+  
+  df <- read_csv(csv_path, show_col_types = FALSE)
+  
+  # Arrondir les colonnes numériques (affichage)
+  df <- df %>%
+    mutate(across(where(is.numeric), ~ sprintf(paste0("%.", digits, "f"), .x)))
+  
+  # Convertir en grob
+  tg <- tableGrob(df, rows = NULL)
+  
+  # Ajouter un titre si fourni
+  if (!is.null(title)) {
+    title_grob <- textGrob(title, gp = gpar(fontsize = 18, fontface = "bold"))
+    tg <- gtable_add_rows(tg, heights = grobHeight(title_grob) + unit(6, "mm"), pos = 0)
+    tg <- gtable_add_grob(tg, title_grob, 1, 1, 1, ncol(tg))
+  }
+  
+  # Sauvegarde PNG
+  png(filename = png_path, width = width_px, height = height_px, res = res)
+  grid.newpage()
+  grid.draw(tg)
+  dev.off()
+  
+  message("✅ Image générée: ", png_path)
+}
+
+```
+
+```{r}
+# TABLE 1 — Top 10 hotspots
+csv_to_png_table(
+  csv_path = file.path(OUTDIR, "top10_hotspots.csv"),
+  png_path = file.path(TABDIR, "table_top10.png"),
+  title = "Top 10 des zones de santé – Score hotspot",
+  digits = 2,
+  width_px = 2200, height_px = 1200, res = 200
+)
+
+# TABLE 2 — Tableau opérationnel (déclencheurs)
+csv_to_png_table(
+  csv_path = file.path(OUTDIR, "trigger_scenarios_X20_window3_FINAL.csv"),
+  png_path = file.path(TABDIR, "table_triggers.png"),
+  title = "Tableau opérationnel – Déclencheurs d’alerte",
+  digits = 2,
+  width_px = 2600, height_px = 1300, res = 200
+)
+
+cat("\n🎯 Tables régénérées dans : ", normalizePath(TABDIR), "\n")
+print(list.files(TABDIR, pattern = "\\.png$", full.names = TRUE))
+
+```
+
+```{r}
+# ===============================
+# 11) Figures ARIMA (Top-10) — version robuste
+# ===============================
+
+# 0) Sécurité dossiers
+dir.create(FIGDIR, recursive = TRUE, showWarnings = FALSE)
+
+# 1) Choisir l'historique : si une zone n'a pas 52 semaines, on garde tout
+last_week_all <- max(ts0$week, na.rm = TRUE)
+
+hist_top <- ts0 %>%
+  filter(health_zone %in% top10_zones) %>%
+  group_by(health_zone) %>%
+  arrange(week) %>%
+  mutate(.row = row_number(), .n = n()) %>%
+  filter(.row > .n - 52) %>%   # garde les 52 dernières obs si dispo, sinon garde tout
+  select(-.row, -.n) %>%
+  ungroup()
+
+fc_plot <- fc_arima %>%
+  filter(health_zone %in% top10_zones)
+
+```
+
+```{r}
+# 2) Boucle unique + logs
+saved <- character(0)
+
+for (z in top10_zones) {
+  
+  # vérifier qu'on a des données historiques pour la zone
+  n_hist <- hist_top %>% filter(health_zone == z) %>% nrow()
+  if (n_hist == 0) {
+    message("⚠️ Zone sans historique dans hist_top: ", z, " -> ignorée")
+    next
+  }
+  
+  p <- hist_top %>%
+    filter(health_zone == z) %>%
+    autoplot(y) +
+    autolayer(
+      fc_plot %>% filter(health_zone == z),
+      level = 95,
+      alpha = 0.6
+    ) +
+    labs(
+      title = "Rougeole — ARIMA : Prévision 1–4 semaines",
+      subtitle = paste("Zone de santé :", z),
+      x = "Semaine",
+      y = "Cas"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(size = 18, face = "bold", hjust = 0),
+      plot.subtitle = element_text(size = 16, face = "bold", color = "black"),
+      axis.title = element_text(size = 13),
+      axis.text  = element_text(size = 11)
+    )
+  
+  f <- file.path(FIGDIR, paste0("ARIMA_forecast_", gsub("[^A-Za-z0-9_]+", "_", z), ".png"))
+  
+  ggsave(filename = f, plot = p, width = 12, height = 6, dpi = 300)
+  
+  if (file.exists(f)) saved <- c(saved, basename(f))
+}
+
+```
+
+```{r}
+# 3) Vérification finale
+cat("\n✅ Figures enregistrées :", length(saved), "/", length(top10_zones), "\n")
+print(saved)
+
+# Option: lister tout ce qui existe réellement
+print(list.files(FIGDIR, pattern = "^ARIMA_forecast_.*\\.png$", full.names = FALSE))
+
+
+
+
+cat("\n✅ Terminé.\n")
+cat("Fichiers principaux dans outputs/ :\n")
+cat("- qc_completeness_by_zone.csv\n")
+cat("- data_cleaning_nowcast.csv\n")
+cat("- forecast_arima_allzones_h1_4.csv\n")
+cat("- top10_hotspots.csv\n")
+cat("- top10_hotspots_plus_forecast_2_4w_IC95.csv\n")
+cat("- trigger_scenarios_X20_window3_FINAL.csv\n")
+cat("Figures dans outputs/figures/ (ARIMA_forecast_*.png + QC)\n")
+
+
+```
+
+```{r}
+# 04_map_hotspots_kinshasa.R — Script COMPLET et CORRECT
+# Carte hotspots rougeole (Kinshasa) avec:
+# - hotspot_score depuis: outputs/top10_hotspots.csv
+# - alert_level   depuis: outputs/trigger_scenarios_X20_window3_FINAL.csv
+# - shapefile     : kin_health_zones.shp (colonne "name")
+# + Harmonisation des noms (N'DJILI vs NDJILI, MONT-NGAFULA vs MONT NGAFULA)
+# + Labels sur la carte (ggrepel) + projection temporaire pour éviter warnings lon/lat
+#
+# Sorties:
+# - outputs/figures/map_hotspots_alert_level_labels.png
+# - outputs/figures/map_hotspots_score_labels.png
+```
+
+```{r}
+# ===============================
+# 0) Packages
+# ===============================
+pkgs <- c("here","sf","dplyr","stringr","readr","ggplot2","ggrepel")
+to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(to_install) > 0) install.packages(to_install, dependencies = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+```
+
+```{r}
+# ===============================
+# 1) Chemins (reproductibles)
+# ===============================
+# Racine du projet via here() (ouvrir le .Rproj)
+project_root <- here::here()
+cat("📌 Racine projet :", project_root, "\n")
+
+DATA_RAW <- here::here("data_raw")
+OUTDIR   <- here::here("outputs","tables")
+FIGDIR   <- here::here("outputs", "figures")
+
+dir.create(OUTDIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIGDIR, showWarnings = FALSE, recursive = TRUE)
+
+```
+
+```{r}
+# Shapefiles
+shp_path  <- file.path(DATA_RAW, "kin_vf.shp")
+shp_path1 <- file.path(DATA_RAW, "kin.shp")
+
+# CSV produits par le script 03 (dans outputs/)
+csv_score <- file.path(OUTDIR, "top10_hotspots.csv")
+csv_alert <- file.path(OUTDIR, "trigger_scenarios_X20_window3_FINAL.csv")
+
+```
+
+```{r}
+# ===============================
+# 2) Fonction de normalisation des noms (clé de jointure)
+# ===============================
+normalize_zone <- function(x) {
+  x %>%
+    as.character() %>%
+    str_to_upper() %>%
+    str_squish() %>%
+    str_replace_all("['’]", "") %>%          # N'DJILI -> NDJILI
+    str_replace_all("[[:punct:]]", " ") %>%  # MONT-NGAFULA -> MONT NGAFULA
+    str_squish()
+}
+
+```
+
+```{r}
+# ===============================
+# 3) Charger le shapefile
+# ===============================
+# Sécurité minimale
+stopifnot(file.exists(shp_path), file.exists(shp_path1))
+
+kin        <- sf::st_read(shp_path, quiet = TRUE)
+contour_sf <- sf::st_read(shp_path1, quiet = TRUE)
+
+plot(contour_sf)
+
+# Colonne shapefile contenant le nom des zones
+ZONE_COL <- "NOM"
+stopifnot(ZONE_COL %in% names(kin))
+
+kin <- kin %>%
+  mutate(
+    hz_name = as.character(.data[[ZONE_COL]]),  # nom original pour label
+    hz_key  = normalize_zone(hz_name)           # clé normalisée pour jointure
+  )
+
+cat("\n=== Shapefile: noms des zones ===\n")
+print(table(kin$hz_name))
+
+```
+
+```{r}
+# ===============================
+# 4) Charger les deux CSV (score + alerte)
+# ===============================
+top10_hotspots <- readr::read_csv(csv_score, show_col_types = FALSE)
+out_alert      <- readr::read_csv(csv_alert, show_col_types = FALSE)
+
+stopifnot(all(c("health_zone", "hotspot_score") %in% names(top10_hotspots)))
+stopifnot(all(c("health_zone", "alert_level")   %in% names(out_alert)))
+
+score2 <- top10_hotspots %>%
+  transmute(
+    hz_key = normalize_zone(health_zone),
+    hotspot_score = as.numeric(hotspot_score)
+  )
+
+alert2 <- out_alert %>%
+  transmute(
+    hz_key = normalize_zone(health_zone),
+    alert_level = as.character(alert_level)
+  )
+
+```
+
+```{r}
+# Fusion score + alerte
+join_tbl <- full_join(score2, alert2, by = "hz_key")
+
+# Jointure au shapefile
+kin_map <- kin %>%
+  left_join(join_tbl, by = "hz_key") %>%
+  mutate(
+    # Harmoniser les niveaux d’alerte
+    alert_level = case_when(
+      is.na(alert_level) ~ "NON CLASSE",
+      alert_level %in% c("ALERTE", "ALERTE (HOTSPOT)", "HOTSPOT") ~ "ALERTE",
+      alert_level %in% c("WATCH", "SURVEILLANCE RENFORCEE", "SURVEILLANCE RENFORCÉE") ~ "WATCH",
+      alert_level %in% c("ROUTINE", "NORMAL") ~ "ROUTINE",
+      TRUE ~ alert_level
+    ),
+    alert_level = factor(alert_level, levels = c("ALERTE", "WATCH", "ROUTINE", "NON CLASSE"))
+  )
+
+```
+
+```{r}
+# QC: vérifier les zones sans correspondance
+missing <- kin_map %>%
+  st_drop_geometry() %>%
+  filter(alert_level == "NON CLASSE" & is.na(hotspot_score)) %>%
+  distinct(hz_name, hz_key)
+
+cat("\n=== QC: zones sans match (devrait être vide) ===\n")
+print(missing)
+
+```
+
+```{r}
+# ===============================
+# 5) Points pour labels (projection temporaire -> meilleurs résultats)
+# ===============================
+# Kinshasa est en lon/lat: on projette en UTM (mètres) pour calculer les points
+kin_proj  <- st_transform(kin_map, 32733)          # UTM 33S
+label_pts <- st_point_on_surface(kin_proj)         # points internes
+label_pts <- st_transform(label_pts, st_crs(kin_map))  # retour CRS original pour ggplot
+
+```
+
+```{r}
+# ===============================
+# 6) Carte 1: Niveaux d’alerte + labels
+# ===============================
+library(ggplot2)
+library(ggrepel)
+
+p_alert <- ggplot() +
+  # Polygones des zones de santé
+  geom_sf(
+    data = kin_map,
+    aes(fill = alert_level),
+    color = "white",
+    linewidth = 0.3
+  ) +
+  
+  # Contour externe de Kinshasa (par-dessus)
+  geom_sf(
+    data = contour_sf,
+    fill = NA,
+    color = "black",
+    linewidth = 0.9
+  ) +
+  
+  # Labels des zones
+  geom_text_repel(
+    data = label_pts,
+    aes(
+      x = st_coordinates(geometry)[,1],
+      y = st_coordinates(geometry)[,2],
+      label = hz_name
+    ),
+    size = 3,
+    min.segment.length = 0,
+    box.padding = 0.25,
+    point.padding = 0.2,
+    seed = 123
+  ) +
+  
+  # Couleurs des niveaux d’alerte
+  scale_fill_manual(
+    values = c(
+      "ALERTE" = "firebrick",
+      "WATCH" = "goldenrod",
+      "ROUTINE" = "seagreen",
+      "NON CLASSE" = "grey85"
+    ),
+    name = "Niveau d'alerte"
+  ) +
+  
+  # Titres
+  labs(
+    title = "Kinshasa — Carte des hotspots rougeole (déclencheurs)",
+    subtitle = "ALERTE / WATCH / ROUTINE (Incidence > P90, croissance ≥ 20%)"
+  ) +
+  
+  theme_minimal()
+
+print(p_alert)
+
+ggplot2::ggsave(
+  filename = file.path(FIGDIR, "map_hotspots_alert_level_labels.png"),
+  plot = p_alert,
+  width = 9,
+  height = 7,
+  dpi = 300
+)
+
+```
+
+```{r}
+# ===============================
+# 7) Carte 2: Score hotspot + labels (optionnel)
+# ===============================
+
+
+# Carte choroplèthe : plus le score est élevé, plus le rouge est foncé
+p_score <- ggplot() +
+  # Polygones avec score
+  geom_sf(
+    data = kin_map,
+    aes(fill = hotspot_score),
+    color = "white", linewidth = 0.3
+  ) +
+  # Dégradé blanc -> rouge foncé (score élevé)
+  scale_fill_gradient(
+    low = "white",
+    high = "darkred",
+    na.value = "grey90",
+    name = "Hotspot score"
+  ) +
+  # Contour externe
+  geom_sf(
+    data = contour_sf,
+    fill = NA, color = "black", linewidth = 0.8
+  ) +
+  # Labels
+  geom_text_repel(
+    data = label_pts,
+    aes(
+      x = st_coordinates(geometry)[,1],
+      y = st_coordinates(geometry)[,2],
+      label = hz_name
+    ),
+    size = 3,
+    min.segment.length = 0,
+    box.padding = 0.25,
+    point.padding = 0.2,
+    seed = 123
+  ) +
+  labs(
+    title = "Kinshasa — Carte du score hotspot rougeole",
+    subtitle = "Score composite (incidence récente + pente + complétude)",
+    fill = "Hotspot score"
+  ) +
+  theme_minimal()
+
+print(p_score)
+
+ggsave(file.path(FIGDIR, "map_hotspots_score_labels.png"),
+       p_score, width = 9, height = 7, dpi = 300)
+
+
+ggplot2::ggsave(
+  filename = file.path(FIGDIR, "map_hotspots_alert_level_labels.png"),
+  plot = p_alert,
+  width = 9,
+  height = 7,
+  dpi = 300
+)
+
+
+```
+
+```{r}
+# ===============================
+# Sauvegarde automatique de TOUS les ggplots en mémoire
+# ===============================
+dir.create(FIGDIR, recursive = TRUE, showWarnings = FALSE)
+
+plots <- Filter(function(x) inherits(x, "ggplot"), mget(ls(), envir = .GlobalEnv))
+
+if (length(plots) == 0) {
+  message("⚠️ Aucun objet ggplot en mémoire. Exécute d'abord les blocs qui créent les graphiques.")
+} else {
+  
+  for (nm in names(plots)) {
+    file_out <- file.path(FIGDIR, paste0(nm, ".png"))
+    ggplot2::ggsave(
+      filename = file_out,
+      plot = plots[[nm]],
+      width = 10,
+      height = 6,
+      dpi = 300
+    )
+    message("✅ Sauvé: ", basename(file_out))
+  }
+  
+  cat("\n✅ Figures exportées dans :", normalizePath(FIGDIR), "\n")
+  print(list.files(FIGDIR, pattern = "\\.png$", full.names = TRUE))
+}
+
+
+```

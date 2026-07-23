@@ -1,0 +1,158 @@
+---
+title: 'Rougeole à Kinshasa: Prévision 2–4 semaines + score d’alerte hotspot'
+author: "Groupe 3: BYAMUNGU_IBOLOBOLO_IMANI_LANDU_MBUILA"
+date: "30 Janvier 2026"
+output:
+  html_document:
+    theme: flatly
+  pdf_document: default
+---
+
+
+
+```{r setup, include=FALSE}
+
+library(here)
+
+FIG <- here("outputs", "figures")
+TAB <- here("outputs", "figures", "images_tables")
+
+```
+
+
+
+<style>
+  .main-container { max-width: 100% !important; }
+  .column-triple {
+    display: flex;
+    justify-content: space-around;
+    gap: 15px;
+  }
+  .col {
+    flex: 1;
+    background: #ffffff;
+    padding: 20px;
+    border-radius: 10px;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+    border-top: 6px solid #D7191C;
+  }
+  h2 { color: #2c3e50; font-size: 1.5em; border-bottom: 2px solid #eee; padding-bottom: 10px; }
+  .metric { background: #eef7fa; padding: 15px; border-left: 5px solid #2C7BB6; margin: 15px 0; border-radius: 4px; }
+</style>
+
+<div class="column-triple">
+
+<div class="col">
+
+## 1. Contexte et objectif
+La rougeole reste une maladie hautement transmissible, marquée par des flambées récurrentes en milieu urbain, particulièrement dans la ville de Kinshasa, tandis que des données de surveillance hebdomadaires parfois incomplètes et des analyses essentiellement rétrospectives limitent l’anticipation et la réponse rapide(Masresha et al., 2023, Patel et al., 2024). Dans ce contexte, le recours à des outils simples de prévision à court terme et d’alerte hotspot est indispensable pour prioriser efficacement les interventions de santé publique.
+
+<div class="metric">
+## 2. Question opérationnelle:   
+Comment développer un outil opérationnel intégré permettant de produire, pour chaque zone de santé, des prévisions à court terme (2–4 semaines), un score hotspot et des déclencheurs d’alerte simples afin d’orienter la prise de décision rapide ?
+
+</div>
+
+## 3. Données utilisées
+*Cas hebdomadaires par zone de santé
+*Niveau : zone – semaine
+*Correction du retard de notification (nowcasting simple)
+*Données agrégées et contrôlées (QC)
+
+## 4. Impact de la quantité des précipitations sur les cas**
+
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "cases_eff_vs_rain_weekly.png"))
+```
+
+
+## 5. Impact de l'ouverture des écoles sur les cas
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "cases_eff_vs_school_open_weekly.png"))
+
+```
+
+
+
+</div>
+
+<div class="col">
+
+## Approche méthodologique
+
+*Séries temporelles par zone
+*Modèle ARIMA simple
+*Prévisions à 4 semaines
+*Incertitude (IC 95 %)
+*Score hotspot composite
+
+## Prévisions de cas dans 2–4 semaines suivante (Top-10 Zones de santé) + IC95%
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "ARIMA_grid_1.png"))
+
+```
+
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "ARIMA_grid_2.png"))
+
+
+```
+
+
+## Score de prediction des hotspot
+
+**incidence récente** (2–3 semaines) + **tendance** (pente) + **complétude des données**
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(TAB, "table_top10.png"))
+
+```
+
+
+
+</div>
+
+<div class="col">
+
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "map_hotspots_score_labels.png"))
+
+```
+
+
+<div class="metric" style="border-left-color: #D7191C;">
+
+## Tableau opérationnel 
+
+**Alerte** si incidence > P90 historique et croissance > 0.20
+**Watch** si incidence > P90 historique ou croissance > 0.20
+**Routine** si aucun critère n'est reuni
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(TAB, "table_triggers.png"))
+
+```
+
+```{r, echo=FALSE, out.width="100%"}
+knitr::include_graphics(file.path(FIG, "map_hotspots_alert_level_labels.png"))
+
+```
+
+
+
+</div>
+
+**Recommandations :**
+-*Vaccination de masse dans les zones prioritaires (Ngaliema et Kisenso)
+-*Isolement des cas pour limiter les contacts
+-*Communication et sensibilisation sur les mesures de protection dans la communauté et au niveau des écoles 
+_*Renforcer la prise en charge clinique
+
+
+</div>
+
+</div>
